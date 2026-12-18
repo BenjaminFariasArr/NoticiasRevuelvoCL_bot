@@ -1,0 +1,439 @@
+import base64
+import io
+import json
+import os
+import re
+import textwrap
+import time
+from urllib.parse import urljoin, urlparse
+
+import feedparser
+import requests
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+BOT_TOKEN = "9150677587:AAH12J9aSPMR6HmZN2P2wBzT67TxXwoBz28"
+CHAT_ID = "8038193924"
+API_KEY_NOTICIAS = os.environ.get("NOTICIAS", "").strip()
+IMGBB_KEY = os.environ.get("IMGBB_KEY", "").strip()
+
+HISTORIAL = "enviadas.json"
+FUENTE_PATH = "Anton-Regular.ttf"
+
+FEEDS = [
+    ("Cooperativa", "https://www.cooperativa.cl/noticias/site/tax/port/all/rss____1.xml"),
+    ("BioBioChile", "https://www.biobiochile.cl/lista/categorias/nacional/rss"),
+    ("T13", "https://www.t13.cl/rss/nacional"),
+    ("24Horas TVN", "https://www.24horas.cl/rss/nacional.xml"),
+    ("ADN Radio", "https://www.adnradio.cl/feed/"),
+    ("La Tercera", "https://www.latercera.com/arc/outboundfeeds/rss/?outputType=xml"),
+    ("CNN Chile", "https://www.cnnchile.com/feed/"),
+    ("El Mostrador", "https://www.elmostrador.cl/destacado/feed/"),
+    ("Google News 1h", "https://news.google.com/rss/search?q=Chile+when:1h&hl=es-419&gl=CL&ceid=CL:es-419"),
+    ("EMOL", "https://news.google.com/rss/search?q=site:emol.com+when:2h&hl=es-419&gl=CL&ceid=CL:es-419"),
+    ("Meganoticias", "https://news.google.com/rss/search?q=site:meganoticias.cl+when:2h&hl=es-419&gl=CL&ceid=CL:es-419"),
+    ("CHV Noticias", "https://news.google.com/rss/search?q=site:chvnoticias.cl+when:2h&hl=es-419&gl=CL&ceid=CL:es-419"),
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept-Language": "es-CL,es;q=0.9",
+}
+
+PALABRAS_LOGO_O_BASURA = (
+    "logo", "favicon", "avatar", "icon", "sprite", "banner", "default", "placeholder", "revuelvo", "google"
+)
+
+
+def cargar_historial():
+    if os.path.exists(HISTORIAL):
+        try:
+            with open(HISTORIAL, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            return set()
+    return set()
+
+
+def guardar_historial(datos):
+    with open(HISTORIAL, "w", encoding="utf-8") as f:
+        json.dump(list(datos)[-500:], f, indent=2)
+
+
+def resolver_url_real(url):
+    if not url or "news.google.com" not in url:
+        return url
+    try:
+        path_parts = [p for p in urlparse(url).path.split("/") if p]
+        token = ""
+        for idx, part in enumerate(path_parts):
+            if part in ("articles", "rss", "read") and idx + 1 < len(path_parts):
+                token = path_parts[idx + 1]
+                break
+        if token:
+            padded = token + "=" * ((4 - len(token) % 4) % 4)
+            decoded_bytes = base64.urlsafe_b64decode(padded.encode("utf-8"))
+            decoded_str = decoded_bytes.decode("latin1", errors="ignore")
+            urls_encontradas = re.findall(r"https?://[^\s\"'<>\\x00-\\x1f]+", decoded_str)
+            for u in urls_encontradas:
+                limpia = u.rstrip(").,;\"'")
+                if "google.com" not in limpia and "gstatic.com" not in limpia:
+                    return limpia
+    except Exception:
+        pass
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=10, allow_redirects=True)
+        if "news.google.com" not in resp.url:
+            return resp.url
+        soup = BeautifulSoup(resp.text, "html.parser")
+        c_tag = soup.find("a", href=re.compile(r"^https?://(?!.*google\.com)"))
+        if c_tag and c_tag.get("href"):
+            return c_tag["href"]
+    except Exception:
+        pass
+    return url
+
+
+def limpiar_titulo(titulo):
+    texto = re.sub(r"\s+", " ", titulo or "").strip()
+    texto = re.split(
+        r"\s+[\|\-–]\s+(?:Cooperativa|BioBioChile|T13|EMOL|La Tercera|24Horas|Meganoticias|CHV|ADN|CNN Chile|El Mostrador|Google News).*$",
+        texto,
+        flags=re.IGNORECASE,
+    )[0]
+    return texto.strip()
+
+
+def descargar_imagen_valida(img_url, base_url=""):
+    if not img_url:
+        return None
+    url_final = urljoin(base_url, img_url.strip())
+    baja = url_final.lower()
+    if any(p in baja for p in PALABRAS_LOGO_O_BASURA) or baja.endswith(".svg"):
+        return None
+    try:
+        resp = requests.get(url_final, headers=HEADERS, timeout=12, allow_redirects=True)
+        resp.raise_for_status()
+        img = Image.open(io.BytesIO(resp.content))
+        img.load()
+        w, h = img.size
+        if w < 450 or h < 260:
+            return None
+        return img.convert("RGB")
+    except Exception:
+        return None
+
+
+def extraer_datos_articulo(url):
+    texto_articulo = ""
+    img_articulo = None
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=14, allow_redirects=True)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        for selector in [
+            ("meta", {"property": "og:image"}),
+            ("meta", {"name": "twitter:image"}),
+            ("meta", {"property": "og:image:secure_url"}),
+        ]:
+            tag = soup.find(*selector)
+            if tag and tag.get("content"):
+                foto = descargar_imagen_valida(tag["content"], resp.url)
+                if foto:
+                    img_articulo = foto
+                    break
+
+        if not img_articulo:
+            contenedores = soup.find_all(["article", "main"]) or [soup]
+            for cont in contenedores:
+                for img_tag in cont.find_all("img"):
+                    candidata = (
+                        img_tag.get("data-src")
+                        or img_tag.get("data-lazy-src")
+                        or img_tag.get("src")
+                    )
+                    foto = descargar_imagen_valida(candidata, resp.url)
+                    if foto:
+                        img_articulo = foto
+                        break
+                if img_articulo:
+                    break
+
+        parrafos = []
+        for p in soup.find_all("p"):
+            txt = re.sub(r"\s+", " ", p.get_text(" ", strip=True))
+            if len(txt) >= 50 and not any(
+                x in txt.lower()
+                for x in ("cookies", "suscríbete", "compartir", "publicidad", "derechos reservados", "lee también", "revisa también")
+            ):
+                parrafos.append(txt)
+        texto_articulo = "\n".join(parrafos[:8])[:2800]
+    except Exception as e:
+        print(f"Error leyendo artículo {url}: {e}")
+
+    return img_articulo, texto_articulo
+
+
+def cargar_fuente(tamano):
+    if os.path.exists(FUENTE_PATH):
+        try:
+            return ImageFont.truetype(FUENTE_PATH, tamano)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def generar_post_imagen(foto_noticia, titulo):
+    ANCHO, ALTO = 1080, 1350
+    ALTO_FOTO = 960
+    ALTO_FRANJA = ALTO - ALTO_FOTO
+
+    canvas = Image.new("RGB", (ANCHO, ALTO), "#FFE600")
+    draw = ImageDraw.Draw(canvas)
+
+    foto_ajustada = ImageOps.fit(
+        foto_noticia, (ANCHO, ALTO_FOTO), method=Image.Resampling.LANCZOS, centering=(0.5, 0.32)
+    )
+    canvas.paste(foto_ajustada, (0, 0))
+
+    font_logo = cargar_fuente(34)
+    logo_txt = "REVUELVO"
+    bbox_logo = draw.textbbox((0, 0), logo_txt, font=font_logo)
+    w_logo = bbox_logo[2] - bbox_logo[0]
+    h_logo = bbox_logo[3] - bbox_logo[1]
+
+    pad_x, pad_y = 26, 10
+    box_w = w_logo + pad_x * 2
+    box_h = h_logo + pad_y * 2
+    box_x = (ANCHO - box_w) // 2
+    box_y = 28
+
+    draw.rounded_rectangle(
+        [box_x, box_y, box_x + box_w, box_y + box_h],
+        radius=10,
+        fill="#C81E1E",
+        outline="#FFFFFF",
+        width=2,
+    )
+    draw.text((box_x + pad_x, box_y + pad_y - 4), logo_txt, font=font_logo, fill="#FFFFFF")
+
+    draw.rectangle([0, ALTO_FOTO, ANCHO, ALTO], fill="#FFE600")
+
+    texto_mayus = limpiar_titulo(titulo).upper()
+    tamano_fuente = 68
+    lineas = [texto_mayus]
+    font_titulo = cargar_fuente(tamano_fuente)
+
+    while tamano_fuente >= 36:
+        font_titulo = cargar_fuente(tamano_fuente)
+        ancho_prom = max(12.0, draw.textlength("M", font=font_titulo) * 0.58)
+        chars_por_linea = max(16, int(980 / ancho_prom))
+        lineas = textwrap.wrap(texto_mayus, width=chars_por_linea)
+
+        altura_linea = tamano_fuente + 8
+        altura_total = len(lineas) * altura_linea
+        if altura_total <= ALTO_FRANJA - 45 and len(lineas) <= 4:
+            break
+        tamano_fuente -= 4
+
+    altura_linea = tamano_fuente + 8
+    altura_total = len(lineas) * altura_linea
+    y_actual = ALTO_FOTO + max(10, (ALTO_FRANJA - altura_total) // 2 - 4)
+
+    for linea in lineas[:4]:
+        w_linea = draw.textlength(linea, font=font_titulo)
+        x_linea = max(20, (ANCHO - w_linea) / 2)
+        draw.text((x_linea, y_actual), linea, font=font_titulo, fill="#0D0D0D")
+        y_actual += altura_linea
+
+    salida = io.BytesIO()
+    canvas.save(salida, format="JPEG", quality=90, optimize=True)
+    salida.seek(0)
+    return salida
+
+
+def subir_a_imgbb(imagen_bytes):
+    if not IMGBB_KEY:
+        print("IMGBB_KEY no configurada.")
+        return "", ""
+    if imagen_bytes.getbuffer().nbytes < 1000:
+        print("Imagen generada vacía o demasiado pequeña.")
+        return "", ""
+
+    for intento in range(3):
+        try:
+            imagen_bytes.seek(0)
+            resp = requests.post(
+                "https://api.imgbb.com/1/upload",
+                params={"key": IMGBB_KEY},
+                files={"image": ("post_revuelvo.jpg", imagen_bytes, "image/jpeg")},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if not payload.get("success"):
+                raise ValueError(f"Respuesta ImgBB sin éxito: {payload}")
+            data = payload.get("data", {})
+            imagen_info = data.get("image") or {}
+            url_img = imagen_info.get("url") or data.get("url") or data.get("display_url") or ""
+            delete_url = data.get("delete_url") or ""
+            if url_img.startswith("http"):
+                return url_img, delete_url
+        except Exception as e:
+            print(f"Error subiendo a ImgBB (intento {intento + 1}): {e}")
+            time.sleep(2.5)
+    return "", ""
+
+
+def borrar_de_imgbb(delete_url):
+    if not delete_url:
+        return
+    try:
+        requests.get(delete_url, headers=HEADERS, timeout=15)
+    except Exception as e:
+        print(f"No se pudo borrar imagen en ImgBB: {e}")
+
+
+def parafrasear_para_redes(titular_limpio, texto_articulo):
+    contexto = texto_articulo.strip() or titular_limpio
+    if API_KEY_NOTICIAS:
+        try:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {API_KEY_NOTICIAS}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "temperature": 0.65,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Eres editor jefe de redes sociales para un medio noticioso chileno en Instagram y Facebook (Revuelvo). "
+                                "Redacta el texto completo de la publicación parafraseando la noticia con palabras propias, tono periodístico ágil, "
+                                "cercano e informativo. Incluye todos los datos clave que aparezcan en el texto (cifras, precios, fechas, comunas, "
+                                "autoridades o consecuencias). Prohibido mencionar otros medios o poner enlaces.\n\n"
+                                "Estructura obligatoria:\n"
+                                "1) Línea inicial con emoji + gancho informativo potente (1 oración).\n"
+                                "2) Cuerpo de 2 párrafos cortos con el desarrollo y los datos concretos de la noticia.\n"
+                                "3) Pregunta directa para generar debate en los comentarios.\n"
+                                "4) 4 hashtags relevantes de Chile (#Chile #NoticiasChile ...)."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Titular: {titular_limpio}\n\nTexto completo de la noticia:\n{contexto}",
+                        },
+                    ],
+                },
+                timeout=25,
+            )
+            resp.raise_for_status()
+            contenido = resp.json()["choices"][0]["message"]["content"].strip()
+            if contenido:
+                return contenido[:850]
+        except Exception as e:
+            print(f"Error en API parafraseo: {e}")
+
+    oraciones = [s.strip() for s in re.split(r"(?<=[.!?])\s+", contexto) if len(s.strip()) > 35]
+    cuerpo = "\n\n".join(oraciones[:3]) if oraciones else titular_limpio
+    return (
+        f"🚨 {titular_limpio}\n\n"
+        f"{cuerpo[:550]}\n\n"
+        f"¿Qué opinas de esta noticia? Te leemos en los comentarios 👇\n\n"
+        f"#Chile #NoticiasChile #Actualidad #Revuelvo"
+    )
+
+
+def enviar_telegram_con_foto(imagen_bytes, copy_texto, url_publica):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    imagen_bytes.seek(0)
+    files = {"photo": ("post_revuelvo.jpg", imagen_bytes, "image/jpeg")}
+    botones = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Publicar en IG y FB", "callback_data": "publicar"},
+                {"text": "❌ Descartar", "callback_data": "descartar"},
+            ]
+        ]
+    }
+    sufijo_url = f"\n\nIMG_URL: {url_publica}"
+    max_copy = 1020 - len(sufijo_url)
+    caption_final = f"{copy_texto[:max_copy]}{sufijo_url}"
+
+    data = {
+        "chat_id": CHAT_ID,
+        "caption": caption_final,
+        "reply_markup": json.dumps(botones),
+    }
+    resp = requests.post(url, data=data, files=files, timeout=25)
+    print(f"Telegram status: {resp.status_code}")
+    resp.raise_for_status()
+
+
+def procesar_noticia(item):
+    link_raw = getattr(item, "link", "")
+    titulo_raw = getattr(item, "title", "")
+    if not link_raw or not titulo_raw:
+        return False
+
+    link_real = resolver_url_real(link_raw)
+    titulo_limpio = limpiar_titulo(titulo_raw)
+
+    foto_rss = None
+    for enc in getattr(item, "enclosures", []) + getattr(item, "media_content", []):
+        href = enc.get("href") or enc.get("url")
+        foto_rss = descargar_imagen_valida(href)
+        if foto_rss:
+            break
+
+    foto_articulo, texto_articulo = extraer_datos_articulo(link_real)
+    foto_final = foto_rss or foto_articulo
+
+    if not foto_final:
+        print(f"Descartada por falta de imagen real: {titulo_limpio}")
+        return False
+
+    imagen_post = generar_post_imagen(foto_final, titulo_limpio)
+    url_publica, delete_url = subir_a_imgbb(imagen_post)
+
+    if not url_publica or not url_publica.startswith("http"):
+        print(f"Descartada porque ImgBB no devolvió URL válida: {titulo_limpio}")
+        imagen_post.close()
+        return False
+
+    try:
+        copy_parafraseado = parafrasear_para_redes(titulo_limpio, texto_articulo)
+        enviar_telegram_con_foto(imagen_post, copy_parafraseado, url_publica)
+        return True
+    finally:
+        imagen_post.close()
+
+
+def revisar():
+    enviadas = cargar_historial()
+    nuevas = False
+
+    for fuente, url_feed in FEEDS:
+        try:
+            feed = feedparser.parse(url_feed)
+            for item in reversed(feed.entries[:2]):
+                link = getattr(item, "link", "")
+                if not link or link in enviadas:
+                    continue
+                if procesar_noticia(item):
+                    enviadas.add(link)
+                    nuevas = True
+                    time.sleep(3)
+        except Exception as e:
+            print(f"Error en feed {fuente}: {e}")
+
+    if nuevas:
+        guardar_historial(enviadas)
+
+
+if __name__ == "__main__":
+    revisar()
